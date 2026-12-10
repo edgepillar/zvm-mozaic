@@ -1,5 +1,5 @@
 // Serve the existing production build to real Chrome with controlled loopback
-// RPC replies. No product modules are replaced and no wallet is connected.
+// RPC replies. The wallet registration scenario uses an in-memory provider.
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {readFile, stat} from 'node:fs/promises'
@@ -13,6 +13,7 @@ import puppeteer from 'puppeteer-core'
 import {decodeFunctionData, encodeFunctionResult, encodeAbiParameters, keccak256, toBytes} from 'viem'
 
 const root = resolve('dist'), base = process.env.BASE_PATH ?? '/zvm-mozaic/'
+const checkWalletRegistration = process.env.MOZAIC_TEST_WALLET_REGISTRATION === '1'
 assert.ok(base.startsWith('/') && base.endsWith('/'))
 const source = execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim()
 assert.match(source, /^[0-9a-f]{40}$/)
@@ -577,7 +578,7 @@ async function failureDetail(error, state, page) {
 try {
   browser = await puppeteer.launch({executablePath, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--no-first-run']})
   const browserVersion = await browser.version()
-  for (const name of ['old-head', 'old-totals', 'late-router', 'unavailable', 'old-chunk', 'old-history', 'old-log-error', 'canvas-switch', 'draft-context', 'draft-fast-return', 'draft-storage-reload', 'legacy-storage-migration', 'draft-concurrent-recovery', 'late-history-details', 'late-router-details', 'live-details', 'board-updates-retry', 'board-canonical-recovery', 'history-unavailable-details', 'unavailable-details', 'pointer-cancel', 'held-pointer-context', 'pinch-spray', 'deferred-route', 'view-dimensions', 'image-stamp', 'image-close', 'image-replace-guide', 'image-close-pending', 'image-drop', 'image-queued-close', 'image-native-escape', 'node-modal-queued-close', 'image-alpha-count', 'image-stamp-overlap', 'image-tall-preview', 'image-paste-svg', 'image-source-budget', 'image-transfer-budget', 'modal-focus-keyboard']) {
+  for (const name of ['old-head', 'old-totals', 'late-router', 'unavailable', 'old-chunk', 'old-history', 'old-log-error', 'canvas-switch', 'draft-context', 'draft-fast-return', 'draft-storage-reload', 'legacy-storage-migration', 'draft-concurrent-recovery', 'late-history-details', 'late-router-details', 'live-details', 'board-updates-retry', 'board-canonical-recovery', 'history-unavailable-details', 'unavailable-details', 'pointer-cancel', 'held-pointer-context', 'pinch-spray', 'deferred-route', 'view-dimensions', 'image-stamp', 'image-close', 'image-replace-guide', 'image-close-pending', 'image-drop', 'image-queued-close', 'image-native-escape', 'node-modal-queued-close', 'image-alpha-count', 'image-stamp-overlap', 'image-tall-preview', 'image-paste-svg', 'image-source-budget', 'image-transfer-budget', 'modal-focus-keyboard', ...(checkWalletRegistration ? ['wallet-network-registration'] : [])]) {
     active = {name, held: new Map(), calls: [], contractCalls: []}; const state = active
     console.log('MOZAIC-BOARD-BROWSER-START ' + JSON.stringify({case: name, source}))
     const context = await browser.createBrowserContext(), page = await context.newPage()
@@ -596,6 +597,32 @@ try {
       })
     }
     await preparePage(page)
+    if (name === 'wallet-network-registration') {
+      await page.evaluateOnNewDocument(address => {
+        const requests = []
+        let registered = false, selected = '0x1'
+        Object.defineProperty(window, '__walletRequests', {value: requests})
+        Object.defineProperty(window, 'ethereum', {value: {
+          on() {},
+          async request(message) {
+            requests.push(structuredClone(message))
+            switch (message.method) {
+              case 'eth_requestAccounts': return [address]
+              case 'eth_accounts': return []
+              case 'eth_chainId': return selected
+              case 'wallet_switchEthereumChain':
+                if (!registered || message.params[0].chainId !== '0x343a') throw {code: 4902}
+                selected = message.params[0].chainId
+                return null
+              case 'wallet_addEthereumChain':
+                registered = true
+                return null
+              default: throw new Error('Unexpected wallet method: ' + message.method)
+            }
+          },
+        }})
+      }, ARTIST)
+    }
     if (['draft-context', 'draft-fast-return', 'draft-storage-reload', 'legacy-storage-migration'].includes(name)) {
       const seeds = {[draftKey(13370)]: name === 'draft-context' || name === 'draft-fast-return' ? draftBytes(1, 0xff0000) : [],
         [draftKey(13371)]: name === 'draft-context' ? draftBytes(2, 0x00ff00) : []}
@@ -605,7 +632,8 @@ try {
     }
     if (name === 'draft-concurrent-recovery') keeper = await storageKeeper(context, {[draftKey(13370)]: draftBytes(1, 0xff0000)})
     if (name === 'image-stamp-overlap') keeper = await storageKeeper(context)
-    const query = new URLSearchParams({rpc: origin + '/node/a/rpc', contract: A, x: (DETAIL_CASES.includes(name) || GESTURE_CASES.includes(name) || IMAGE_CASES.includes(name) || MODAL_CASES.includes(name)) ? '500' : '0', y: (DETAIL_CASES.includes(name) || GESTURE_CASES.includes(name) || IMAGE_CASES.includes(name) || MODAL_CASES.includes(name)) ? '500' : '0', z: '8', ...(['late-router', 'late-router-details'].includes(name) ? {router: R} : {})})
+    const node = name === 'wallet-network-registration' ? 'b' : 'a'
+    const query = new URLSearchParams({rpc: origin + '/node/' + node + '/rpc', contract: A, x: (DETAIL_CASES.includes(name) || GESTURE_CASES.includes(name) || IMAGE_CASES.includes(name) || MODAL_CASES.includes(name)) ? '500' : '0', y: (DETAIL_CASES.includes(name) || GESTURE_CASES.includes(name) || IMAGE_CASES.includes(name) || MODAL_CASES.includes(name)) ? '500' : '0', z: '8', ...(['late-router', 'late-router-details'].includes(name) ? {router: R} : {})})
     if (name === 'draft-concurrent-recovery') {query.set('x', '500'); query.set('y', '500')}
     if (name === 'image-stamp-overlap') query.set('x', '999')
     // Opening the keeper tab can background the product. Its real visibility
@@ -615,7 +643,40 @@ try {
     await page.goto(origin + base + '?' + query, {waitUntil: 'domcontentloaded'})
     assert.equal(await page.evaluate(() => document.visibilityState), 'visible')
     await page.waitForSelector('[data-testid="node-picker"]')
-    if (name === 'old-head') {
+    if (name === 'wallet-network-registration') {
+      const connect = '[data-testid="connect"]'
+      const connectWallet = async () => {
+        await page.click(connect)
+        const entry = await page.waitForSelector('dialog[open] ::-p-text(Injected wallet)', {visible: true})
+        await entry.click()
+      }
+      await waitStats(page, 7, 8); await connectWallet()
+      await page.waitForFunction(() => document.querySelector('dialog[open] [role="alert"]')?.textContent.includes('independently verified settings'))
+      const refused = await page.evaluate(() => window.__walletRequests)
+      assert.deepEqual(refused.map(row => row.method), ['eth_requestAccounts', 'wallet_switchEthereumChain'])
+      assert.equal(refused[1].params[0].chainId, '0x343b')
+      await page.click('dialog[open] button[title="Close"]')
+      await page.waitForSelector('dialog[open]', {hidden: true})
+
+      await changeNode(page, origin + '/node/a/rpc')
+      await waitStats(page, 5, 6); await connectWallet()
+      await page.waitForSelector('dialog[open]', {hidden: true})
+      const requests = (await page.evaluate(() => window.__walletRequests)).slice(refused.length)
+      assert.deepEqual(requests.map(row => row.method), [
+        'eth_requestAccounts', 'wallet_switchEthereumChain', 'wallet_addEthereumChain', 'eth_chainId',
+        'wallet_switchEthereumChain', 'eth_chainId',
+      ])
+      assert.deepEqual(requests[2].params, [{
+        chainId: '0x343a',
+        chainName: 'Chain 13370',
+        nativeCurrency: {name: 'Zenon', symbol: 'ZNN', decimals: 18},
+        rpcUrls: ['https://wallet-rpc.example/rpc'],
+      }])
+      await page.click(connect)
+      await page.waitForFunction(() => document.querySelector('dialog[open]')?.textContent.includes('Injected wallet on Chain 13370'))
+      results.push({case: name, refusedUnknownNetwork: 13371, selectedWalletNetwork: 13370,
+        registrationRpc: 'https://wallet-rpc.example/rpc', publicClientUsedLoopbackRpc: true, pass: true})
+    } else if (name === 'old-head') {
       await until(() => state.held.has('head'), 'The original A snapshot head must actually be pending')
       await changeNode(page, origin + '/node/b/rpc'); await waitStats(page, 7, 8)
       const before = state.contractCalls.filter(row => row.node === 'b' && row.functionName === 'chunk').length
@@ -1536,7 +1597,7 @@ try {
       results.push({case: name, observedUnavailableStats: await stats(page), pass: true})
     }
     assert.equal(unexpected.length, unexpectedStart); assert.deepEqual(errors.slice(errorStart), [])
-    const result = {...results.at(-1), source, actualProductionBundleAndVueDOM: true, controlledLoopbackRPC: true, walletProviderOrPublicNetwork: false, actualProductPageVisibility: await page.evaluate(() => document.visibilityState)}
+    const result = {...results.at(-1), source, actualProductionBundleAndVueDOM: true, controlledLoopbackRPC: true, controlledWalletProvider: name === 'wallet-network-registration', realWalletProviderOrPublicNetwork: false, actualProductPageVisibility: await page.evaluate(() => document.visibilityState)}
     assert.equal(result.actualProductPageVisibility, 'visible')
     console.log('MOZAIC-BOARD-BROWSER ' + JSON.stringify(result))
     } catch (error) {
@@ -1554,14 +1615,14 @@ try {
   }
   console.log('MOZAIC-BOARD-BROWSER-AGGREGATE ' + JSON.stringify({source, attempted: results.length + failures.length, passed: results.length, failures}))
   assert.deepEqual(failures, [], 'All independent production scenarios must pass')
-  assert.equal(results.length, 40); assert.deepEqual(errors, []); assert.deepEqual(unexpected, [])
+  assert.equal(results.length, 40 + Number(checkWalletRegistration)); assert.deepEqual(errors, []); assert.deepEqual(unexpected, [])
   assert.ok(delivered.has('index.html') && Array.from(delivered.keys()).some(name => name.endsWith('.js')))
   console.log('MOZAIC-BOARD-BROWSER-SUMMARY ' + JSON.stringify({schema: 1, source, cases: results.length, passed: results.length, failed: 0,
     browserVersion, nodeVersion: process.version, platform: process.platform, architecture: process.arch,
     actualProductPageVisibility: 'visible', independentScenarioFailuresCollectedBeforeFinalVerdict: true,
     actualProductionEntryRoutes: ['canvas', 'gallery'], actualDraftPixelsPreserved: 1, actualIndexedDBAndLegacyStorage: true, nativeStorageLockCases: 4, actualDraftReloadCases: 2, actualSharedDraftRecoveryCases: 1, actualPixelDetailCases: 7, stationaryPointerDetailCases: 2, actualBoardReadRetryCases: 2, actualCanonicalBoardRecoveryCases: 1, actualGestureAndNavigationCases: 5, actualTouchInputCases: 3, actualRouteTimerBoundaryCases: 1, actualSmallCanvasCases: 1, actualImageImportCases: 14, actualImageBudgetCases: 1, actualImageTransferBudgetCases: 1, actualBrowserClipboardEventCases: 3, actualNativePictureSizeCases: 1, actualNativeAlphaCountCases: 1, actualNativeStampOverlapCases: 1, actualNativeFileDropCases: 4, actualNativeModalCases: 4, actualModalFocusKeyboardCases: 1, actualQueuedModalCloseCases: 2, actualNativeEscapeCases: 5, actualNativePNGPlacementCases: 3, actualNativeSVGResourceCases: 5, actualExplicitObjectURLLifetimeCases: 6, actualPendingImportCloseCases: 2,
     servedBuildFiles: Object.fromEntries(Array.from(delivered).sort()), unexpectedExternalRequests: 0, pageOrFixtureErrors: 0,
-    walletProvidersConnected: 0, publicNetworkOrRealNoMExecution: false, sourceTestHooksOrProductModuleReplacements: 0}))
+    controlledWalletProvidersConnected: Number(checkWalletRegistration), realWalletProvidersConnected: 0, publicNetworkOrRealNoMExecution: false, sourceTestHooksOrProductModuleReplacements: 0}))
 } catch (error) {
   console.log('MOZAIC-BOARD-BROWSER-RUN-FAILURE ' + JSON.stringify({case: active?.name, source,
     errorType: error.name, message: String(error.message).slice(0, 240),

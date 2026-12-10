@@ -47,6 +47,14 @@ The first canvas, `0xa46b…86d8` with router `0x4ecc…6b29`, had no `clear()`.
 It's still on chain. Before it was replaced, its 192.34 ZNN pot
 was withdrawn to the owner's address.
 
+## Wallet network settings
+
+The node picker changes the RPC Mozaic reads. For app-driven wallet network
+registration, set both `VITE_ZVM_WALLET_CHAIN_ID` and `VITE_ZVM_WALLET_RPC`
+from the reviewed deployment when building the site. The wallet RPC must be
+an HTTPS URL. Wallets can still switch to networks already in their settings,
+including local development networks added directly in the wallet.
+
 ## How a paint travels
 
 ```mermaid

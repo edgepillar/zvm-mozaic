@@ -42,5 +42,10 @@ jobs:
       - run: cp .env.example .env
       - run: npm run typecheck
       - run: npm run build
+        env:
+          VITE_ZVM_WALLET_CHAIN_ID: '13370'
+          VITE_ZVM_WALLET_RPC: https://wallet-rpc.example/rpc
       - name: Check production canvas storage details gestures navigation and images
         run: npm run test:board-browser
+        env:
+          MOZAIC_TEST_WALLET_REGISTRATION: '1'

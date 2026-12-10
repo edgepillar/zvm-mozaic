@@ -131,6 +131,9 @@ function leave() {
         <p v-if="!wallets.length" class="px-3 py-4 text-[13px] text-dim">
           No EVM wallet answered in this browser. Install Syrius, MetaMask, Rabby or Phantom, then reload this page.
         </p>
+        <p v-if="wallet.error" role="alert" class="px-3 py-2 text-[13px]" style="color: var(--danger)">
+          {{ wallet.error }}
+        </p>
         <p class="px-3 pt-2 pb-1 text-[12px] text-dim border-t border-line mt-2">
           Drawing is free. Painting asks your wallet for an ordinary EVM transaction, which a relayer posts to Zenon.
         </p>
