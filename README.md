@@ -32,8 +32,15 @@ a local [zvm-devnet](https://github.com/Zenoglyphs-VM/zvm-devnet)'s.
 
 ## Deploy
 
-Every push to `main` publishes to GitHub Pages (Settings, Pages, Source:
-GitHub Actions), built with the organisation's `ZVM_NODE` and `ZVM_GATEWAY`
-Actions variables. Add `public/CNAME` to serve from a domain's root.
+The `main` branch is the GitHub Pages publication branch. Select GitHub
+Actions as the Pages source and configure the organisation's `ZVM_NODE` and
+`ZVM_GATEWAY` Actions variables. Add `public/CNAME` to serve from a domain's
+root.
+
+A push to a `ci/pages-*` branch builds and packages a preview using
+`.env.example`. The workflow run contains the Pages artifact. The build checks
+the project path and the 404 fallback. Publication from `main` takes the
+artifact named by that run's successful build and uses the `github-pages`
+environment.
 
 MIT licence. The full guide, with how it works and why: [docs/GUIDE.md](docs/GUIDE.md).
