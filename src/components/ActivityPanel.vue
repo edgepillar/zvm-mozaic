@@ -6,7 +6,7 @@
 // loads anyway to know who painted each pixel, so this costs no request of
 // its own.
 import {computed, ref} from 'vue'
-import {board, paints, type Paint} from '../core/board'
+import {board, paints, retryHistory, type Paint} from '../core/board'
 import {chain} from '../core/chain'
 import {wallet} from '../core/wallet'
 import {explorerUrl} from '../core/endpoint'
@@ -56,7 +56,7 @@ function ago(block: number): string {
       </div>
       <div class="stat card px-2.5 py-2">
         <span class="ledger">Last day</span>
-        <b class="text-[14px]">{{ compact(windowPixels) }}</b>
+        <b class="text-[14px]">{{ board.historyFrom === null || board.historyError || board.syncError ? '-' : compact(windowPixels) }}</b>
       </div>
       <div class="stat card px-2.5 py-2">
         <span class="ledger flex items-center">Pot</span>
@@ -74,8 +74,12 @@ function ago(block: number): string {
       </InfoTip>
     </div>
 
-    <p v-if="board.historyLoading && !paints.length" class="text-dim text-[12.5px]">Reading the last day of paints...</p>
-    <p v-else-if="!paints.length" class="text-dim text-[12.5px]">Nobody has painted in the last day. Be first.</p>
+    <p v-if="board.historyLoading && (board.historyError || !paints.length)" class="text-dim text-[12.5px]" role="status">Reading the last day of paints...</p>
+    <div v-else-if="board.historyError" class="text-dim text-[12.5px] flex flex-wrap items-center gap-x-2" role="status" data-testid="activity-history-status">
+      Recent activity could not be read.
+      <button type="button" class="link" @click="retryHistory">Retry activity</button>
+    </div>
+    <p v-else-if="board.historyFrom !== null && !board.syncError && !paints.length" class="text-dim text-[12.5px]">Nobody has painted in the last day. Be first.</p>
 
     <TransitionGroup v-if="tab === 'live'" tag="ol" name="list" class="grid content-start gap-0.5 max-h-[340px] lg:max-h-none lg:flex-1 lg:min-h-0 overflow-auto -mx-1.5 px-1.5">
       <li v-for="p in recent" :key="p.tx">

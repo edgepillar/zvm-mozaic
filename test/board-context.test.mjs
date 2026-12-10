@@ -107,11 +107,80 @@ test('a rejected obsolete log range starts no recursive retries on the new RPC',
 test('current rejected log ranges retain recursive lower-then-upper splitting and order', async () => {
   const f = await fixture(); await f.loaded(); const done = f.api.sync(14), first = f.pending('logs')[0]
   assert.equal(first.body.params[0].fromBlock, hex(11)); assert.equal(first.body.params[0].toBlock, hex(14))
-  await f.reply(first, null, {message: 'range too large'}); const lower = f.pending('logs')[0]
+  await f.reply(first, null, {code: -32000, message: 'exceed maximum block range: 2'}); const lower = f.pending('logs')[0]
   assert.equal(lower.body.params[0].fromBlock, hex(11)); assert.equal(lower.body.params[0].toBlock, hex(12)); await f.reply(lower, [painted(12, [{index: 0, rgb: 0x112233}])])
   const upper = f.pending('logs')[0]; assert.equal(upper.body.params[0].fromBlock, hex(13)); assert.equal(upper.body.params[0].toBlock, hex(14))
   await f.reply(upper, [painted(14, [{index: 0, rgb: 0x445566}])]); await done
   assert.equal(f.api.colorAt(0), 0x445566); assert.equal(f.api.board.syncedTo, 14)
+})
+test('an unavailable log read preserves the cursor and pixels until a fresh head retry succeeds', async () => {
+  const f = await fixture()
+  await f.loaded({pixels: [{index: 0, rgb: 0x112233}]})
+  const count = f.requests.length
+  const failed = f.api.sync(14)
+  await f.reply(f.pending('logs')[0], null, {code: -32005, message: 'Rate limit exceeded'})
+  await failed
+  assert.equal(f.requests.length, count + 1)
+  assert.equal(f.api.board.syncError, true)
+  assert.equal(f.api.board.syncedTo, 10)
+  assert.equal(f.api.colorAt(0), 0x112233)
+
+  const retry = f.api.sync()
+  await f.reply(f.pending('head')[0], hex(14))
+  const recovered = f.pending('logs')[0]
+  assert.equal(recovered.body.params[0].fromBlock, hex(11))
+  assert.equal(recovered.body.params[0].toBlock, hex(14))
+  await f.reply(recovered, [painted(14, [{index: 0, rgb: 0x445566}])])
+  await retry
+  assert.equal(f.api.board.syncError, false)
+  assert.equal(f.api.board.syncedTo, 14)
+  assert.equal(f.api.colorAt(0), 0x445566)
+})
+test('range splits have a shared budget and leave the original cursor when a read is incomplete', async () => {
+  const f = await fixture()
+  await f.loaded()
+  const done = f.api.sync(5100)
+  let requests = 0
+  while (f.pending('logs').length) {
+    assert.ok(++requests <= 34, 'Two normal ranges and at most 32 subdivisions')
+    const row = f.pending('logs')[0]
+    const {fromBlock, toBlock} = row.body.params[0]
+    if (Number(toBlock) - Number(fromBlock) < 64) {
+      await f.reply(row, Number(fromBlock) === 11 ? [painted(11, [{index: 0, rgb: 0x112233}])] : [])
+    } else {
+      await f.reply(row, null, {message: 'query returned more than 20000 results'})
+    }
+  }
+  await done
+  assert.ok(requests > 16)
+  assert.equal(f.api.board.syncError, true)
+  assert.equal(f.api.board.syncedTo, 10)
+  assert.equal(f.api.colorAt(0), 0xffffff)
+  assert.equal(f.api.paints.value.length, 0)
+})
+test('an incomplete history result stays unavailable and a single retry restores attribution', async () => {
+  const f = await fixture()
+  const loaded = f.api.load()
+  await f.snapshot(10, [{index: 0, rgb: 0x112233}])
+  await loaded
+  const history = f.pending('logs')[0]
+  await f.background({ignore: [history]})
+  const count = f.requests.length
+  await f.reply(history, null)
+  assert.equal(f.requests.length, count)
+  assert.equal(f.api.board.historyFrom, null)
+  assert.equal(f.api.board.historyError, true)
+  assert.equal(f.api.board.historyLoading, false)
+  assert.equal(f.api.colorAt(0), 0x112233)
+
+  f.api.retryHistory()
+  f.api.retryHistory()
+  assert.equal(f.pending('logs').length, 1)
+  await f.reply(f.pending('logs')[0], [painted(5, [{index: 0, rgb: 0x445566}])])
+  assert.equal(f.api.board.historyError, false)
+  assert.equal(f.api.board.historyFrom, 0)
+  assert.equal(f.api.whoPainted(0).painter, ARTIST)
+  assert.equal(f.api.colorAt(0), 0x112233)
 })
 test('live sync uses the beat without an extra head request and preserves complete event order', async () => {
   const f = await fixture(); await f.loaded(); const count = f.requests.length, seen = []; f.api.onArrived(rows => seen.push(...rows.map(row => row.block)))

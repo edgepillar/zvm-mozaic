@@ -89,7 +89,8 @@ export async function fixture(options = {}) {
   const ports = {
     vue,
     '../core/board': {board, W: width, H: height, surface: canvas(), paints: {value: []},
-      colorAt: i => options.background?.(i) ?? 0xffffff, whoPainted: () => null, onChanged: on('changed'), onAttributionChanged: on('attribution'), onArrived: on('arrived')},
+      colorAt: i => options.background?.(i) ?? 0xffffff, whoPainted: () => null, sync: async () => {},
+      onChanged: on('changed'), onAttributionChanged: on('attribution'), onArrived: on('arrived')},
     '../core/draft': draft,
     '../core/prefs': {prefs, axis: {x: 500, y: 500}, used: color => usedColors.push(color), putDown() {}},
     '../core/image': {guide, stamp, isImage: options.isImage ?? (() => false), pixelsOf: options.pixelsOf ?? (() => [])},

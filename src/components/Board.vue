@@ -12,7 +12,7 @@
 // numbers; the status line under the canvas is the one reactive object, and
 // it is written at most once a frame.
 import {computed, onBeforeUnmount, onMounted, reactive, ref, watch} from 'vue'
-import {board, colorAt, onArrived, onAttributionChanged, onChanged, paints, surface, whoPainted, W, H, type Paint} from '../core/board'
+import {board, colorAt, onArrived, onAttributionChanged, onChanged, paints, surface, sync, whoPainted, W, H, type Paint} from '../core/board'
 import {beginStroke, draftSurface, endStroke, onLayers, pending, pendingSurface, put, remove, seen, draftState} from '../core/draft'
 import {axis, prefs, putDown, used} from '../core/prefs'
 import {blend, toHex} from '../core/color'
@@ -877,11 +877,11 @@ const unknownWhy = computed(() => {
   const c = picked.value
   if (!c) return ''
   if (board.status !== 'ready') return 'Canvas details are unavailable.'
-  if (c.painter) return ''
+  if (c.painter || board.syncError) return ''
   if (board.historyLoading) return 'Reading recent activity...'
-  if (board.historyFrom === null) return 'Recent activity could not be read.'
+  if (board.historyError || board.historyFrom === null) return 'Recent activity could not be read.'
   if (board.clearedAt !== null && chain.head !== null && c.color === 0xffffff) return `Blank since the owner cleared the canvas, ${agoBlocks(chain.head - board.clearedAt)}.`
-  const everything = board.historyFrom !== null && endpoint.deployBlock !== null && board.historyFrom <= endpoint.deployBlock
+  const everything = endpoint.deployBlock !== null && board.historyFrom <= endpoint.deployBlock
   return everything ? 'Never painted.' : 'Not painted in the last day. Who painted it before then is older than this page reads.'
 })
 
@@ -1160,6 +1160,13 @@ const zoomLabel = computed(() => (hud.zoom >= 1 ? `${Math.round(hud.zoom * 100)}
       <div class="pop p-4 max-w-[360px] grid gap-2 text-[13px]">
         <span style="color: var(--danger)">The canvas could not be read.</span>
         <span class="text-dim break-words">{{ board.error }}</span>
+      </div>
+    </div>
+
+    <div v-if="board.status === 'ready' && board.syncError" class="absolute inset-x-2 bottom-9 flex justify-center pointer-events-none">
+      <div class="glass rounded-md px-3 py-2 text-[12px] flex flex-wrap items-center gap-x-2 pointer-events-auto" role="status" data-testid="board-sync-status">
+        Canvas updates are delayed.
+        <button type="button" class="link" @click="sync()">Retry canvas updates</button>
       </div>
     </div>
 

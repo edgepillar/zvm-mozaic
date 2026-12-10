@@ -29,6 +29,7 @@ import {decodePixels, PER_SLOT, type Px} from './codec'
 /** About a day of momentums at the measured fifteen seconds each. */
 export const HISTORY_BLOCKS = 5760
 const LOG_SPAN = 5000
+const MAX_LOG_SPLITS = 16
 const SLOTS_PER_CALL = 10_000
 
 const PAINTED_TOPIC = keccak256(toBytes('Painted(address,uint256,bytes)'))
@@ -60,9 +61,11 @@ export const board = reactive({
   height: 0,
   /** Every event up to and including this block has been applied. */
   syncedTo: 0,
+  syncError: false,
   /** The first block of the history window, once it has loaded. */
   historyFrom: null as number | null,
   historyLoading: false,
+  historyError: false,
   painted: null as bigint | null,
   /** The block the canvas was last cleared in, when a clear is in what this page has read. */
   clearedAt: null as number | null,
@@ -256,7 +259,8 @@ function invalidate(): number {
   totalsAt = 0
   const owns = () => generation === selected && active === null
   for (const [key, value] of Object.entries({progress: 0, error: null, width: 0, height: 0,
-    syncedTo: 0, historyFrom: null, historyLoading: false, painted: null, clearedAt: null, balance: null})) {
+    syncedTo: 0, syncError: false, historyFrom: null, historyLoading: false, historyError: false,
+    painted: null, clearedAt: null, balance: null})) {
     if (!owns()) return selected
     Object.assign(board, {[key]: value})
   }
@@ -277,6 +281,8 @@ function invalidate(): number {
 
 let nextId = 1
 
+class BoardRpcError extends Error {}
+
 /**
  * One JSON-RPC call, never batched: the snapshot's answers are up to a
  * megabyte each, and batching ten of them would hold the first back until the
@@ -294,7 +300,7 @@ async function rpc<T = any>(context: BoardContext, method: string, params: unkno
   if (!res.ok) throw new Error(`${method}: ${res.status} ${res.statusText}`)
   const body = await res.json()
   requireCurrent(owns)
-  if (body.error) throw new Error(body.error.message ?? `${method} failed`)
+  if (body.error) throw new BoardRpcError(body.error.message ?? `${method} failed`)
   return body.result as T
 }
 
@@ -310,25 +316,32 @@ interface RawLog {
  * so a paint and the name it was painted in arrive together and in order.
  * Split when the node refuses a range as too big.
  */
-async function logs(context: BoardContext, address: Address[], from: number, to: number, owns: () => boolean): Promise<RawLog[]> {
+async function logs(context: BoardContext, address: Address[], from: number, to: number, owns: () => boolean, budget: {splits: number}): Promise<RawLog[]> {
   requireCurrent(owns)
-  if (from > to) return []
   try {
-    return await rpc<RawLog[]>(context, 'eth_getLogs', [
+    const result = await rpc<RawLog[]>(context, 'eth_getLogs', [
       {address, topics: [[PAINTED_TOPIC, PAINTED_BY_TOPIC, CLEARED_TOPIC]], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}`},
     ], 60_000, owns)
+    if (!Array.isArray(result)) throw new Error('Board log result is missing')
+    return result
   } catch (err) {
     requireCurrent(owns)
-    // The devnet node caps a query at 20,000 results. Halve and retry.
-    if (to - from < 1) throw err
-    const mid = Math.floor((from + to) / 2)
-    return [...(await logs(context, address, from, mid, owns)), ...(await logs(context, address, mid + 1, to, owns))]
+    // Match explicit range or result limits. RPC error codes also cover rate limits.
+    if (from === to || budget.splits === 0 || !(err instanceof BoardRpcError) ||
+        !/^(?:(?:block )?range (?:is )?too large\b|exceed maximum block range:\s*\d+\b|query returned more than \d+ results\b|log response size exceeded\b)/i.test(err.message)) throw err
+    budget.splits--
+    const mid = from + Math.floor((to - from) / 2)
+    return [...(await logs(context, address, from, mid, owns, budget)), ...(await logs(context, address, mid + 1, to, owns, budget))]
   }
 }
 
 async function logsChunked(context: BoardContext, address: Address[], from: number, to: number, owns: () => boolean): Promise<RawLog[]> {
   const out: RawLog[] = []
-  for (let a = from; a <= to; a += LOG_SPAN) out.push(...(await logs(context, address, a, Math.min(to, a + LOG_SPAN - 1), owns)))
+  const budget = {splits: MAX_LOG_SPLITS}
+  for (let a = from; a <= to; a += LOG_SPAN) {
+    const range = await logs(context, address, a, Math.min(to, a + LOG_SPAN - 1), owns, budget)
+    for (const entry of range) out.push(entry)
+  }
   return out
 }
 
@@ -489,12 +502,21 @@ async function loadHistory(context: BoardContext, head: number) {
     if (!owns()) return
     board.historyFrom = from
     if (!owns()) return
+    board.historyError = false
+    if (!owns()) return
     board.historyLoading = false
     notifyAttribution(owns)
   } catch {
-    /* the activity list says it could not be read; the canvas is unaffected */
+    if (owns()) board.historyError = true
   } finally {
     if (owns()) board.historyLoading = false
+  }
+}
+
+export function retryHistory() {
+  const context = active
+  if (context && current(context) && board.status === 'ready' && board.historyError && !board.historyLoading) {
+    void loadHistory(context, board.syncedTo)
   }
 }
 
@@ -526,7 +548,11 @@ export function sync(head?: number): Promise<void> {
         knownHead = null
         const target = hinted ?? parseInt(await rpc<Hex>(context, 'eth_blockNumber', [], 60_000, scope.owns), 16)
         if (!scope.owns()) return
-        if (target <= board.syncedTo) continue
+        if (!Number.isSafeInteger(target) || target < board.syncedTo) throw new Error('Board head is unavailable')
+        if (target === board.syncedTo) {
+          board.syncError = false
+          continue
+        }
         const raw = await logsChunked(context, scope.addresses, board.syncedTo + 1, target, scope.owns)
         if (!scope.owns()) return
         const arrived = apply(raw, true, scope.owns)
@@ -538,6 +564,8 @@ export function sync(head?: number): Promise<void> {
         if (!scope.owns()) return
         board.syncedTo = target
         if (!scope.owns()) return
+        board.syncError = false
+        if (!scope.owns()) return
         if (arrived.length) {
           for (const fn of arrivals) {
             if (!scope.owns()) return
@@ -545,7 +573,7 @@ export function sync(head?: number): Promise<void> {
           }
         }
       } catch {
-        /* the next block tries again from the same place */
+        if (scope.owns()) board.syncError = true
       }
     } while (owner.again && scope.owns())
   }
