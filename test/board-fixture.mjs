@@ -9,15 +9,17 @@ const A = '0x' + '1'.repeat(40), B = '0x' + '2'.repeat(40), R = '0x' + '3'.repea
 const alpha = 'http://alpha.invalid/rpc', beta = 'http://beta.invalid/rpc'
 const TOPIC = {paint: '0x' + 'a'.repeat(64), by: '0x' + 'b'.repeat(64), clear: '0x' + 'c'.repeat(64)}
 const TX = '0x' + 'd'.repeat(64), hex = value => '0x' + Number(value).toString(16)
+const blockHash = (height, branch = 0) => '0x' + (BigInt(branch) * (1n << 64n) + BigInt(Math.max(0, height))).toString(16).padStart(64, '0')
+const blockRef = (number, branch = 0) => ({number, hash: blockHash(number, branch), parentHash: blockHash(number - 1, branch)})
 const settle = async () => {for (let i = 0; i < 24; i++) await Promise.resolve()}
 const pixels = (list) => list.map(({index, rgb}) => index.toString(16).padStart(6, '0') + rgb.toString(16).padStart(6, '0')).join('')
 const word = value => BigInt(value).toString(16).padStart(64, '0')
 const addressTopic = address => '0x' + address.slice(2).padStart(64, '0')
-const painted = (block, list, sender = ARTIST, tx = TX) => ({blockNumber: hex(block), transactionHash: tx,
+const painted = (block, list, sender = ARTIST, tx = TX) => ({blockNumber: hex(block), blockHash: blockHash(block), transactionHash: tx,
   topics: [TOPIC.paint, addressTopic(sender)], data: '0x' + word(list.length) + word(64) + word(list.length * 6) + pixels(list)})
-const credited = (block, artist = ARTIST) => ({blockNumber: hex(block), transactionHash: TX,
+const credited = (block, artist = ARTIST) => ({blockNumber: hex(block), blockHash: blockHash(block), transactionHash: TX,
   topics: [TOPIC.by, addressTopic(artist)], data: '0x'})
-const cleared = block => ({blockNumber: hex(block), transactionHash: TX, topics: [TOPIC.clear], data: '0x'})
+const cleared = block => ({blockNumber: hex(block), blockHash: blockHash(block), transactionHash: TX, topics: [TOPIC.clear], data: '0x'})
 function chunk(list = []) {
   const slots = new Map()
   for (const {index, rgb} of list) {const slot = Math.floor(index / 10), shift = BigInt(index % 10) * 24n
@@ -26,7 +28,7 @@ function chunk(list = []) {
 }
 
 async function fixture(options = {}) {
-  const requests = [], watches = [], beats = [], surfaces = [], draws = []
+  const requests = [], blockReads = [], watches = [], beats = [], surfaces = [], draws = []
   let clock = 100_000, onState = null, onFetch = null
   const endpoint = {rpc: alpha, chainId: 1, contract: A, router: null, deployBlock: null, health: 'ok',
     canvas: {width: options.width ?? 10, height: options.height ?? 10, price: 1n, owner: ARTIST}}
@@ -41,6 +43,14 @@ async function fixture(options = {}) {
     fetch(url, values) {
       let resolve, reject; const promise = new Promise((yes, no) => {resolve = yes; reject = no})
       const body = JSON.parse(values.body), call = body.method === 'eth_call' ? JSON.parse(body.params[0].data) : null
+      if (body.method === 'eth_getBlockByNumber') {
+        assert.equal(body.params[1], false)
+        const number = Number(body.params[0])
+        blockReads.push({url, number})
+        const block = options.header ? options.header(number, url) : blockRef(number)
+        resolve({ok: true, json: async () => ({result: block && {...block, number: hex(block.number)}})})
+        return promise
+      }
       const kind = body.method === 'eth_blockNumber' ? 'head' : body.method === 'eth_getLogs' ? 'logs' :
         body.method === 'eth_getBalance' ? 'balance' : call.functionName
       const row = {url, values, body, call, kind, resolve, reject, answered: false}; requests.push(row)
@@ -99,12 +109,13 @@ async function fixture(options = {}) {
       if (changed) return row.callback(next, old)
     })
   }
-  return {api, endpoint, requests, watches, beats, surfaces, draws, pending, reply, snapshot, background, change,
+  return {api, endpoint, requests, blockReads, watches, beats, surfaces, draws, pending, reply, snapshot, background, change,
     time(value) {clock = value}, observe(callback) {onState = callback}, reenter(callback) {onFetch = callback},
-    beat(head) {for (const callback of beats) callback(head)},
+    sync(head) {return api.sync(typeof head === 'number' ? blockRef(head) : head)},
+    beat(head) {for (const callback of beats) callback(typeof head === 'number' ? blockRef(head) : head)},
     async reject(row) {assert.ok(row && !row.answered); row.answered = true; row.reject(new Error('Memory read failed')); await settle()},
     async loaded(options = {}) {const done = api.load(); await snapshot(options.head ?? 10, options.pixels ?? []); await done; await background(options)},
   }
 }
 
-export {A, B, R, ARTIST, alpha, beta, TOPIC, TX, hex, settle, pixels, word, addressTopic, painted, credited, cleared, chunk, fixture};
+export {A, B, R, ARTIST, alpha, beta, TOPIC, TX, hex, blockRef, settle, pixels, word, addressTopic, painted, credited, cleared, chunk, fixture};

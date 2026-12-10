@@ -176,21 +176,20 @@ painted.
 
 ## Loading, and what it costs the node
 
-The page reads the canvas once as a snapshot: ten `eth_call`s to
-`chunk(start, 10000)`, three at a time. The rows fill in as the answers
-arrive. Only painted slots come back, so an empty canvas costs almost nothing
-to read and a full one about 3.6 MB. The page then replays every `Painted`
-event after the block number it read before the snapshot. Events apply in
-chain order and the last write wins, so it doesn't matter which block each
-chunk was read at. No archive state is needed.
+The page reads the canvas as a snapshot with ten calls to
+`chunk(start, 10000)`, up to three at a time. Each call selects the same block hash
+and requires it to remain canonical. Progress updates as the answers arrive.
+The page publishes the pixels after the node confirms the snapshot block is
+still canonical. A full canvas returns about 3.6 MB.
 
 After that the page looks at the chain once per refresh interval, 15 s by
 default: one momentum, which is as fast as a new block can land. The node
-dialog offers 15 s, 30 s, 1 min or paused. Each look is one `eth_blockNumber`.
-Only when the head has moved does it read that block (for the base fee) and
-make one `eth_getLogs`. The contract's totals are read at most once a minute.
-A hidden tab doesn't poll at all. An open tab costs the node about four small
-requests a minute, plus one log read per block that actually moved.
+dialog offers 15 s, 30 s, 1 min or paused. Each look reads the latest header.
+When the chain extends, the page reads logs for the new block range and
+confirms the target header before applying them. If a previously accepted
+block is replaced or the chain moves to a lower height, the page takes a
+fresh snapshot and rebuilds recent activity. The contract's totals are read
+at most once a minute. A hidden tab does not poll.
 
 Who painted each pixel comes from events rather than state, so the page knows
 it for the last day (5,760 blocks) and not before.

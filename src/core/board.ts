@@ -1,12 +1,8 @@
 // The canvas as the chain has it, kept in this tab.
 //
-// Loading is a snapshot plus a replay. The snapshot is the contract's state,
-// read with `chunk()` in ten calls of ten thousand slots; the replay is every
-// Painted event after the block number read *before* the snapshot. The
-// snapshot may already include some of those events, and replaying them is
-// harmless: events apply in chain order and the last write to a pixel wins, so
-// the result is the chain's state at the head, whichever block each chunk was
-// read at. No archive state is needed, which a pruned node would not have.
+// Loading binds all chunk reads to the same canonical block hash. Once the
+// snapshot is accepted, later events extend it in chain order. A replacement
+// of the accepted block takes a new snapshot and discards its old attribution.
 //
 // After that, every block's events are applied as the block lands (chain.ts
 // beats once per momentum), and whoever listens is told what arrived, so the
@@ -23,7 +19,7 @@ import {reactive, shallowRef, watch} from 'vue'
 import {decodeFunctionResult, encodeFunctionData, keccak256, toBytes, type Address, type Hex} from 'viem'
 import {MOZAIC_ABI} from './abi'
 import {endpoint, ready} from './endpoint'
-import {onBlock} from './chain'
+import {onBlock, type BlockReference} from './chain'
 import {decodePixels, PER_SLOT, type Px} from './codec'
 
 /** About a day of momentums at the measured fifteen seconds each. */
@@ -153,12 +149,16 @@ function cleared(block: number, pixels: boolean, owns: () => boolean) {
   }
 }
 
-function set(index: number, rgb: number) {
+function writePixel(pixels: Uint8ClampedArray, index: number, rgb: number) {
   const o = index * 4
-  rgba[o] = rgb >> 16
-  rgba[o + 1] = (rgb >> 8) & 0xff
-  rgba[o + 2] = rgb & 0xff
-  rgba[o + 3] = rgb === 0xffffff ? 0 : 255
+  pixels[o] = rgb >> 16
+  pixels[o + 1] = (rgb >> 8) & 0xff
+  pixels[o + 2] = rgb & 0xff
+  pixels[o + 3] = rgb === 0xffffff ? 0 : 255
+}
+
+function set(index: number, rgb: number) {
+  writePixel(rgba, index, rgb)
   const x = index % W
   const y = (index - x) / W
   if (!dirty) dirty = {x0: x, y0: y, x1: x, y1: y}
@@ -230,7 +230,8 @@ let active: BoardContext | null = null
 let loading: {context: BoardContext; promise: Promise<void>} | null = null
 let syncing: {context: BoardContext; epoch: number; promise: Promise<void>; again: boolean} | null = null
 let totalsReading: {context: BoardContext; promise: Promise<void>} | null = null
-let knownHead: {context: BoardContext; head: number} | null = null
+let knownHead: {context: BoardContext; head: BlockReference} | null = null
+let acceptedHead: BlockReference | null = null
 let totalsAt = 0
 
 function current(context: BoardContext): boolean {
@@ -256,6 +257,7 @@ function invalidate(): number {
   active = null
   loading = syncing = totalsReading = null
   knownHead = null
+  acceptedHead = null
   totalsAt = 0
   const owns = () => generation === selected && active === null
   for (const [key, value] of Object.entries({progress: 0, error: null, width: 0, height: 0,
@@ -304,11 +306,48 @@ async function rpc<T = any>(context: BoardContext, method: string, params: unkno
   return body.result as T
 }
 
+async function blockAt(context: BoardContext, number: number, owns: () => boolean): Promise<BlockReference | null> {
+  const block = await rpc<{number: Hex; hash: Hex; parentHash: Hex} | null>(
+    context, 'eth_getBlockByNumber', [`0x${number.toString(16)}`, false], 60_000, owns,
+  )
+  if (block === null) return null
+  const hash = /^0x[\da-f]{64}$/i
+  if (!block || Number(block.number) !== number || !hash.test(block.hash) || !hash.test(block.parentHash)) {
+    throw new Error('The selected node returned an incomplete block header')
+  }
+  return {number, hash: block.hash, parentHash: block.parentHash}
+}
+
+async function readHead(context: BoardContext, owns: () => boolean): Promise<BlockReference> {
+  const value = await rpc<Hex>(context, 'eth_blockNumber', [], 60_000, owns)
+  const number = /^0x[\da-f]+$/i.test(value) ? Number(value) : NaN
+  if (!Number.isSafeInteger(number) || number < 0) throw new Error('The selected node did not return a block number')
+  const block = await blockAt(context, number, owns)
+  if (!block) throw new Error('The selected node did not return its head block')
+  return block
+}
+
+async function isCanonical(context: BoardContext, block: BlockReference, owns: () => boolean): Promise<boolean> {
+  return (await blockAt(context, block.number, owns))?.hash === block.hash
+}
+
+function replaces(head: BlockReference, accepted: BlockReference): boolean {
+  if (head.number === accepted.number) return head.hash !== accepted.hash
+  return head.number < accepted.number || (head.number === accepted.number + 1 && head.parentHash !== accepted.hash)
+}
+
 interface RawLog {
   blockNumber: Hex
+  blockHash: Hex
   transactionHash: Hex
   topics: Hex[]
   data: Hex
+}
+
+function checkLogAnchor(raw: RawLog[], head: BlockReference) {
+  if (raw.some(log => Number(log.blockNumber) === head.number && log.blockHash !== head.hash)) {
+    throw new Error('Board logs came from a different block')
+  }
 }
 
 /**
@@ -401,7 +440,7 @@ function apply(raw: RawLog[], pixels: boolean, owns: () => boolean): Paint[] {
   return out
 }
 
-function applyChunk(result: Hex) {
+function applyChunk(result: Hex, pixels: Uint8ClampedArray) {
   const hex = decodeFunctionResult({abi: MOZAIC_ABI, functionName: 'chunk', data: result}) as Hex
   // 36 bytes an entry: slot (4), then the slot's 32-byte value, in which pixel
   // k is bits 24k..24k+23 counted from the right, stored XOR 0xFFFFFF.
@@ -410,13 +449,13 @@ function applyChunk(result: Hex) {
     const value = hex.slice(o + 8, o + 72)
     for (let k = 0; k < PER_SLOT; k++) {
       const end = 64 - k * 6
-      set(slot * PER_SLOT + k, parseInt(value.slice(end - 6, end), 16) ^ 0xffffff)
+      writePixel(pixels, slot * PER_SLOT + k, parseInt(value.slice(end - 6, end), 16) ^ 0xffffff)
     }
   }
 }
 
 /** Loads the canvas from scratch; only the current pending snapshot is shared. */
-export function load(): Promise<void> {
+export function load(head?: BlockReference): Promise<void> {
   if (loading && current(loading.context)) return loading.promise
   const canvas = endpoint.canvas, address = endpoint.contract, chainId = endpoint.chainId, rpc = endpoint.rpc
   const selected = invalidate()
@@ -431,12 +470,14 @@ export function load(): Promise<void> {
     if (loading?.promise === promise) loading = null
   })
   loading = {context, promise}
-  void snapshot(context).then(accept, decline)
+  void snapshot(context, head).then(accept, decline)
   return promise
 }
 
-async function snapshot(context: BoardContext) {
+async function snapshot(context: BoardContext, hinted?: BlockReference) {
   const owns = () => current(context), canvas = context.canvas
+  let reading = true
+  const stillReading = () => reading && owns()
   try {
     board.status = 'loading'
     if (!owns()) return
@@ -450,55 +491,70 @@ async function snapshot(context: BoardContext) {
       if (!owns()) return
       fn()
     }
-    const head = parseInt(await rpc<Hex>(context, 'eth_blockNumber', []), 16)
+    const head = hinted ?? await readHead(context, owns)
     if (!owns()) return
+    const pixels = new Uint8ClampedArray(rgba.length)
+    const selector = {blockHash: head.hash, requireCanonical: true}
     const slots = (canvas.width * canvas.height) / PER_SLOT
     const starts: number[] = []
     for (let s = 0; s < slots; s += SLOTS_PER_CALL) starts.push(s)
     let done = 0
     const queue = [...starts]
-    // Preserve three workers, ten-thousand-slot calls and progressive rendering.
+    // Keep progress visible while the three workers fill a private snapshot.
     await Promise.all(Array.from({length: 3}, async () => {
       for (let start = queue.shift(); start !== undefined; start = queue.shift()) {
-        if (!owns()) return
+        if (!stillReading()) return
         const data = encodeFunctionData({abi: MOZAIC_ABI, functionName: 'chunk', args: [BigInt(start), BigInt(SLOTS_PER_CALL)]})
-        const result = await rpc<Hex>(context, 'eth_call', [{to: context.address, data}, 'latest'])
-        if (!owns()) return
-        applyChunk(result)
-        flush(owns)
-        if (!owns()) return
+        const result = await rpc<Hex>(context, 'eth_call', [{to: context.address, data}, selector], 60_000, stillReading)
+        if (!stillReading()) return
+        applyChunk(result, pixels)
         board.progress = ++done / starts.length
       }
     }))
+    if (!await isCanonical(context, head, owns)) throw new Error('The canvas snapshot block changed')
     if (!owns()) return
-    board.syncedTo = head
+    rgba.set(pixels)
+    sctx.putImageData(image!, 0, 0)
+    acceptedHead = head
+    board.syncedTo = head.number
     if (!owns()) return
     board.status = 'ready'
+    if (!owns()) return
+    for (const fn of changed) {
+      if (!owns()) return
+      fn()
+    }
     if (!owns()) return
     void refreshTotals(true)
     void sync()
     void loadHistory(context, head)
-  } catch (err: any) {
+  } catch {
+    reading = false
     if (!owns()) return
     board.status = 'error'
-    if (owns()) board.error = err?.message ?? String(err)
+    if (owns()) board.error = 'The selected node could not provide a canonical canvas snapshot.'
   }
 }
 
-async function loadHistory(context: BoardContext, head: number) {
+async function loadHistory(context: BoardContext, head: BlockReference) {
   const selected = ++historyGeneration, scope = logScope(context)
   const owns = () => scope.owns() && historyGeneration === selected
   if (!owns()) return
   board.historyLoading = true
   try {
     if (!owns()) return
-    const from = Math.max(context.deployBlock ?? 0, head - HISTORY_BLOCKS, 0)
-    const raw = await logsChunked(context, scope.addresses, from, head, owns)
+    const from = Math.max(context.deployBlock ?? 0, head.number - HISTORY_BLOCKS, 0)
+    const raw = await logsChunked(context, scope.addresses, from, head.number, owns)
+    checkLogAnchor(raw, head)
+    if (!await isCanonical(context, head, owns)) {
+      if (owns()) void sync()
+      throw new Error('The recent activity block changed')
+    }
     if (!owns()) return
     // History changes attribution only; newer live pixels and painters survive.
     const older = apply(raw, false, owns)
     if (!owns()) return
-    paints.value = [...older, ...paints.value.filter((p) => p.block > head)]
+    paints.value = [...older, ...paints.value.filter((p) => p.block > head.number)]
     if (!owns()) return
     board.historyFrom = from
     if (!owns()) return
@@ -515,16 +571,19 @@ async function loadHistory(context: BoardContext, head: number) {
 
 export function retryHistory() {
   const context = active
-  if (context && current(context) && board.status === 'ready' && board.historyError && !board.historyLoading) {
-    void loadHistory(context, board.syncedTo)
+  if (context && current(context) && acceptedHead && board.status === 'ready' && board.historyError && !board.historyLoading) {
+    void loadHistory(context, acceptedHead)
   }
 }
 
 /** Apply every event through the beat's head; hints belong to this board only. */
-export function sync(head?: number): Promise<void> {
+export function sync(head?: BlockReference): Promise<void> {
   const context = active
   if (!context || !current(context)) return Promise.resolve()
-  if (head !== undefined) knownHead = {context, head}
+  if (head) {
+    if (board.status === 'error' || (acceptedHead && replaces(head, acceptedHead))) return load(head)
+    knownHead = {context, head}
+  }
   if (board.status !== 'ready') return Promise.resolve()
   const scope = logScope(context)
   if (syncing?.context === context && syncing.epoch === scope.epoch) {
@@ -546,14 +605,31 @@ export function sync(head?: number): Promise<void> {
       try {
         const hinted = knownHead?.context === context ? knownHead.head : null
         knownHead = null
-        const target = hinted ?? parseInt(await rpc<Hex>(context, 'eth_blockNumber', [], 60_000, scope.owns), 16)
-        if (!scope.owns()) return
-        if (!Number.isSafeInteger(target) || target < board.syncedTo) throw new Error('Board head is unavailable')
-        if (target === board.syncedTo) {
+        const target = hinted ?? await readHead(context, scope.owns)
+        const accepted = acceptedHead
+        if (!scope.owns() || !accepted) return
+        if (replaces(target, accepted)) {
+          await load(target)
+          return
+        }
+        if (target.number === accepted.number) {
           board.syncError = false
           continue
         }
-        const raw = await logsChunked(context, scope.addresses, board.syncedTo + 1, target, scope.owns)
+        const raw = await logsChunked(context, scope.addresses, accepted.number + 1, target.number, scope.owns)
+        checkLogAnchor(raw, target)
+        // A direct child identifies its parent. A skipped range also needs a
+        // current check of the previously accepted block.
+        const [targetCurrent, acceptedCurrent] = await Promise.all([
+          isCanonical(context, target, scope.owns),
+          target.number === accepted.number + 1 || isCanonical(context, accepted, scope.owns),
+        ])
+        if (!scope.owns()) return
+        if (!targetCurrent) throw new Error('The board update block changed')
+        if (!acceptedCurrent) {
+          await load(target)
+          return
+        }
         if (!scope.owns()) return
         const arrived = apply(raw, true, scope.owns)
         if (!scope.owns()) return
@@ -562,7 +638,8 @@ export function sync(head?: number): Promise<void> {
         if (!scope.owns()) return
         flush(scope.owns)
         if (!scope.owns()) return
-        board.syncedTo = target
+        acceptedHead = target
+        board.syncedTo = target.number
         if (!scope.owns()) return
         board.syncError = false
         if (!scope.owns()) return
@@ -629,9 +706,9 @@ watch(() => endpoint.router, () => {
   historyGeneration++
   syncing = null
   const context = active
-  if (!context || !current(context) || board.status !== 'ready') return
+  if (!context || !current(context) || !acceptedHead || board.status !== 'ready') return
   void sync()
-  void loadHistory(context, board.syncedTo)
+  void loadHistory(context, acceptedHead)
 }, {flush: 'sync'})
 
 /** The canvas, or a part of it, as a PNG. */

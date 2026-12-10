@@ -12,7 +12,7 @@
 // numbers; the status line under the canvas is the one reactive object, and
 // it is written at most once a frame.
 import {computed, onBeforeUnmount, onMounted, reactive, ref, watch} from 'vue'
-import {board, colorAt, onArrived, onAttributionChanged, onChanged, paints, surface, sync, whoPainted, W, H, type Paint} from '../core/board'
+import {board, colorAt, load, onArrived, onAttributionChanged, onChanged, paints, surface, sync, whoPainted, W, H, type Paint} from '../core/board'
 import {beginStroke, draftSurface, endStroke, onLayers, pending, pendingSurface, put, remove, seen, draftState} from '../core/draft'
 import {axis, prefs, putDown, used} from '../core/prefs'
 import {blend, toHex} from '../core/color'
@@ -1160,6 +1160,7 @@ const zoomLabel = computed(() => (hud.zoom >= 1 ? `${Math.round(hud.zoom * 100)}
       <div class="pop p-4 max-w-[360px] grid gap-2 text-[13px]">
         <span style="color: var(--danger)">The canvas could not be read.</span>
         <span class="text-dim break-words">{{ board.error }}</span>
+        <button type="button" class="link" @click="load()">Retry canvas</button>
       </div>
     </div>
 

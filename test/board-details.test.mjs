@@ -18,7 +18,7 @@ if (baseline) {
   test('original live pixel subscribers run before the matching transaction is published', async () => {
     const f = await fixture(); await f.loaded(); let seen = 'not called'
     f.api.onChanged(() => {seen = transaction(f.api)})
-    const done = f.api.sync(11); await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x445566}])]); await done
+    const done = f.sync(11); await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x445566}])]); await done
     assert.equal(seen, null); assert.equal(transaction(f.api), TX)
   })
 } else {
@@ -33,7 +33,7 @@ if (baseline) {
   test('live pixel subscribers already see the complete matching paint transaction', async () => {
     const f = await fixture(); await f.loaded(); const order = []
     f.api.onChanged(() => order.push(['pixels', transaction(f.api)])); f.api.onArrived(rows => order.push(['arrival', rows[0].tx]))
-    const done = f.api.sync(11); await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x445566}])]); await done
+    const done = f.sync(11); await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x445566}])]); await done
     assert.deepEqual(order, [['pixels', TX], ['arrival', TX]]); assert.equal(f.api.board.syncedTo, 11)
   })
   test('unsubscribed detail consumers receive no later history refresh', async () => {
@@ -95,7 +95,7 @@ if (baseline) {
     const f = await fixture(); await f.loaded(); let switched = false, arrivals = 0
     f.api.onChanged(() => {if (!switched && f.api.whoPainted(0)?.block === 11) {switched = true; f.change({rpc: beta, contract: B, canvas: {...f.endpoint.canvas}})}})
     f.api.onArrived(() => {arrivals++})
-    const done = f.api.sync(11); await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x445566}])]); await done
+    const done = f.sync(11); await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x445566}])]); await done
     assert.equal(arrivals, 0); assert.equal(f.api.board.syncedTo, 0); assert.equal(f.api.paints.value.length, 0)
     await f.snapshot(20); await f.background({head: 20}); assert.equal(f.api.board.syncedTo, 20)
   })

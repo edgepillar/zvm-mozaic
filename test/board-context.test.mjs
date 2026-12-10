@@ -1,22 +1,28 @@
 // Original test bodies retained; share their unchanged declared capability fixture.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {A, B, R, ARTIST, alpha, beta, TOPIC, TX, hex, settle, pixels, word, addressTopic, painted, credited, cleared, chunk, fixture} from './board-fixture.mjs'
+import {A, B, R, ARTIST, alpha, beta, TOPIC, TX, hex, blockRef, settle, pixels, word, addressTopic, painted, credited, cleared, chunk, fixture} from './board-fixture.mjs'
 
-test('snapshot retains original calls, progressive pixels and current metadata', async () => {
+test('snapshot binds the original chunk calls to one canonical hash and publishes current metadata', async () => {
   const f = await fixture(); await f.loaded({pixels: [{index: 0, rgb: 0x123456}, {index: 99, rgb: 0xff8000}]})
   assert.equal(f.api.board.status, 'ready'); assert.equal(f.api.board.progress, 1); assert.equal(f.api.board.syncedTo, 10)
   assert.equal(f.api.colorAt(0), 0x123456); assert.equal(f.api.colorAt(99), 0xff8000); assert.equal(f.api.colorAt(1), 0xffffff)
   assert.equal(f.api.board.painted, 2n); assert.equal(f.api.board.balance, 3n); assert.equal(f.api.board.historyFrom, 0)
   assert.ok(f.requests.every(row => row.url === alpha && row.values.signal.milliseconds === 60_000))
   const read = f.requests.find(row => row.kind === 'chunk'); assert.deepEqual(read.call.args, ['0', '10000'])
-  assert.equal(read.body.params[0].to, A); assert.equal(read.body.params[1], 'latest')
+  assert.equal(read.body.params[0].to, A)
+  assert.deepEqual(read.body.params[1], {blockHash: blockRef(10).hash, requireCanonical: true})
 })
 test('the million-pixel snapshot retains ten original calls and three concurrent workers', async () => {
   const f = await fixture({width: 1000, height: 1000}), done = f.api.load(); await f.reply(f.pending('head')[0], hex(10))
   assert.deepEqual(f.pending('chunk').map(row => row.call.args[0]), ['0', '10000', '20000'])
   let completed = 0
-  while (f.pending('chunk').length) {assert.ok(f.pending('chunk').length <= 3); await f.reply(f.pending('chunk')[0], chunk()); completed++}
+  while (f.pending('chunk').length) {
+    assert.ok(f.pending('chunk').length <= 3)
+    const row = f.pending('chunk')[0]
+    assert.deepEqual(row.body.params[1], {blockHash: blockRef(10).hash, requireCanonical: true})
+    await f.reply(row, chunk()); completed++
+  }
   await done; assert.equal(completed, 10); assert.equal(f.api.W, 1000); assert.equal(f.api.H, 1000); assert.equal(f.api.board.progress, 1)
   await f.background()
 })
@@ -57,7 +63,86 @@ test('health loss clears old decoration, history and canvas pixels without chang
 })
 test('a failed current snapshot stays visible and a later load recovers', async () => {
   const f = await fixture(), done = f.api.load(); await f.reject(f.requests[0]); await done
-  assert.equal(f.api.board.status, 'error'); assert.equal(f.api.board.error, 'Memory read failed'); await f.loaded(); assert.equal(f.api.board.error, null)
+  assert.equal(f.api.board.status, 'error')
+  assert.equal(f.api.board.error, 'The selected node could not provide a canonical canvas snapshot.')
+  await f.loaded(); assert.equal(f.api.board.error, null)
+})
+test('a replaced snapshot block discards staged colors and the next head takes a fresh snapshot', async () => {
+  let branch = 0
+  const f = await fixture({header: number => blockRef(number, branch)})
+  const snapshot = f.api.load()
+  await f.reply(f.pending('head')[0], hex(10))
+  const held = f.pending('chunk')[0]
+  branch = 1
+  await f.reply(held, chunk([{index: 0, rgb: 0xff0000}]))
+  await snapshot
+  assert.equal(f.api.board.status, 'error')
+  assert.equal(f.api.colorAt(0), 0xffffff)
+  assert.equal(f.pending('logs').length, 0)
+
+  const replacement = f.sync(blockRef(10, branch))
+  const current = f.pending('chunk')[0]
+  assert.equal(current.body.params[1].blockHash, blockRef(10, branch).hash)
+  await f.reply(current, chunk([{index: 0, rgb: 0x445566}]))
+  await replacement; await f.background()
+  assert.equal(f.api.board.syncedTo, 10)
+  assert.equal(f.api.colorAt(0), 0x445566)
+})
+test('same-height replacement and rollback discard late old activity and rebuild attribution', async () => {
+  let branch = 0
+  const f = await fixture({header: number => blockRef(number, branch)})
+  const initial = f.api.load()
+  await f.snapshot(10, [{index: 0, rgb: 0x112233}]); await initial
+  const old = f.pending('logs')[0]
+  await f.background({ignore: [old]})
+
+  branch = 1
+  const replaced = f.sync(blockRef(10, branch))
+  assert.equal(f.api.board.status, 'loading')
+  await f.reply(f.pending('chunk')[0], chunk([{index: 0, rgb: 0x445566}]))
+  await replaced
+  const newLog = {...painted(10, [{index: 0, rgb: 0x445566}], B), blockHash: blockRef(10, branch).hash}
+  await f.background({ignore: [old], logs: [newLog]})
+  await f.reply(old, [painted(10, [{index: 0, rgb: 0xff0000}])])
+  assert.equal(f.api.whoPainted(0).painter, B)
+  assert.equal(f.api.colorAt(0), 0x445566)
+
+  const retreated = f.sync(blockRef(8, branch))
+  await f.reply(f.pending('chunk')[0], chunk())
+  await retreated; await f.background({head: 8})
+  assert.equal(f.api.board.syncedTo, 8)
+  assert.equal(f.api.colorAt(0), 0xffffff)
+  assert.equal(f.api.whoPainted(0), null)
+  assert.equal(f.api.paints.value.length, 0)
+})
+test('a skipped range requires the old anchor to remain canonical before applying any events', async () => {
+  let branch = 0
+  const f = await fixture({header: number => blockRef(number, branch)})
+  await f.loaded()
+  branch = 1
+  const refresh = f.sync(blockRef(14, branch))
+  const arriving = {...painted(14, [{index: 0, rgb: 0xff0000}]), blockHash: blockRef(14, branch).hash}
+  await f.reply(f.pending('logs')[0], [arriving])
+  assert.equal(f.api.board.status, 'loading')
+  assert.equal(f.api.colorAt(0), 0xffffff)
+  assert.equal(f.api.paints.value.length, 0)
+  assert.deepEqual(f.blockReads.slice(-2).map(row => row.number), [14, 10])
+  await f.reply(f.pending('chunk')[0], chunk([{index: 0, rgb: 0x445566}]))
+  await refresh; await f.background({head: 14})
+  assert.equal(f.api.board.syncedTo, 14)
+  assert.equal(f.api.colorAt(0), 0x445566)
+})
+test('live logs cannot advance the cursor if the target block changes before publication', async () => {
+  let branch = 0
+  const f = await fixture({header: number => blockRef(number, branch)})
+  await f.loaded({pixels: [{index: 0, rgb: 0x112233}]})
+  const sync = f.sync(11)
+  branch = 1
+  await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0xff0000}])])
+  await sync
+  assert.equal(f.api.board.syncError, true)
+  assert.equal(f.api.board.syncedTo, 10)
+  assert.equal(f.api.colorAt(0), 0x112233)
 })
 test('late old totals cannot overwrite the new canvas counters or balance', async () => {
   const f = await fixture(); const first = f.api.load(); await f.snapshot(); await first
@@ -105,7 +190,7 @@ test('a rejected obsolete log range starts no recursive retries on the new RPC',
   await f.snapshot(20); await f.background({head: 20})
 })
 test('current rejected log ranges retain recursive lower-then-upper splitting and order', async () => {
-  const f = await fixture(); await f.loaded(); const done = f.api.sync(14), first = f.pending('logs')[0]
+  const f = await fixture(); await f.loaded(); const done = f.sync(14), first = f.pending('logs')[0]
   assert.equal(first.body.params[0].fromBlock, hex(11)); assert.equal(first.body.params[0].toBlock, hex(14))
   await f.reply(first, null, {code: -32000, message: 'exceed maximum block range: 2'}); const lower = f.pending('logs')[0]
   assert.equal(lower.body.params[0].fromBlock, hex(11)); assert.equal(lower.body.params[0].toBlock, hex(12)); await f.reply(lower, [painted(12, [{index: 0, rgb: 0x112233}])])
@@ -117,7 +202,7 @@ test('an unavailable log read preserves the cursor and pixels until a fresh head
   const f = await fixture()
   await f.loaded({pixels: [{index: 0, rgb: 0x112233}]})
   const count = f.requests.length
-  const failed = f.api.sync(14)
+  const failed = f.sync(14)
   await f.reply(f.pending('logs')[0], null, {code: -32005, message: 'Rate limit exceeded'})
   await failed
   assert.equal(f.requests.length, count + 1)
@@ -125,7 +210,7 @@ test('an unavailable log read preserves the cursor and pixels until a fresh head
   assert.equal(f.api.board.syncedTo, 10)
   assert.equal(f.api.colorAt(0), 0x112233)
 
-  const retry = f.api.sync()
+  const retry = f.sync()
   await f.reply(f.pending('head')[0], hex(14))
   const recovered = f.pending('logs')[0]
   assert.equal(recovered.body.params[0].fromBlock, hex(11))
@@ -139,7 +224,7 @@ test('an unavailable log read preserves the cursor and pixels until a fresh head
 test('range splits have a shared budget and leave the original cursor when a read is incomplete', async () => {
   const f = await fixture()
   await f.loaded()
-  const done = f.api.sync(5100)
+  const done = f.sync(5100)
   let requests = 0
   while (f.pending('logs').length) {
     assert.ok(++requests <= 34, 'Two normal ranges and at most 32 subdivisions')
@@ -184,27 +269,27 @@ test('an incomplete history result stays unavailable and a single retry restores
 })
 test('live sync uses the beat without an extra head request and preserves complete event order', async () => {
   const f = await fixture(); await f.loaded(); const count = f.requests.length, seen = []; f.api.onArrived(rows => seen.push(...rows.map(row => row.block)))
-  const done = f.api.sync(12); assert.equal(f.requests.length, count + 1)
+  const done = f.sync(12); assert.equal(f.requests.length, count + 1)
   await f.reply(f.pending('logs')[0], [painted(11, [{index: 0, rgb: 0x112233}]), painted(12, [{index: 0, rgb: 0x445566}])]); await done
   assert.equal(f.api.colorAt(0), 0x445566); assert.deepEqual(seen, [11, 12]); assert.equal(f.api.board.syncedTo, 12)
 })
 test('a new board sync proceeds while the previous canvas log read is still pending', async () => {
-  const f = await fixture(); await f.loaded(); const old = f.api.sync(100), held = f.pending('logs')[0]
+  const f = await fixture(); await f.loaded(); const old = f.sync(100), held = f.pending('logs')[0]
   f.change({rpc: beta, chainId: 2, contract: B, canvas: {...f.endpoint.canvas}}); await f.snapshot(20)
   assert.equal(f.pending('head').length, 1); await f.background({head: 21})
   await f.reply(held, [painted(100, [{index: 0, rgb: 0xff0000}])]); await old
   assert.equal(f.api.board.syncedTo, 21); assert.equal(f.api.colorAt(0), 0xffffff)
 })
 test('a pending sync coalesces reentry and retains the newest current beat', async () => {
-  const f = await fixture(); await f.loaded(); const done = f.api.sync(12)
-  for (let i = 0; i < 100; i++) assert.equal(f.api.sync(14), done)
+  const f = await fixture(); await f.loaded(); const done = f.sync(12)
+  for (let i = 0; i < 100; i++) assert.equal(f.sync(14), done)
   await f.reply(f.pending('logs')[0], []); const next = f.pending('logs')[0]
   assert.equal(next.body.params[0].fromBlock, hex(13)); assert.equal(next.body.params[0].toBlock, hex(14)); await f.reply(next, []); await done
   assert.equal(f.api.board.syncedTo, 14)
 })
 test('a late old head hint cannot cause new-canvas reads through the old chain height', async () => {
-  const f = await fixture(); await f.loaded(); const old = f.api.sync(100), held = f.pending('logs')[0]
-  f.api.sync(110); f.change({rpc: beta, chainId: 2, contract: B, canvas: {...f.endpoint.canvas}})
+  const f = await fixture(); await f.loaded(); const old = f.sync(100), held = f.pending('logs')[0]
+  f.sync(110); f.change({rpc: beta, chainId: 2, contract: B, canvas: {...f.endpoint.canvas}})
   await f.snapshot(20); await f.background({head: 20}); await f.reply(held, []); await old
   assert.ok(f.requests.filter(row => row.url === beta && row.kind === 'logs').every(row => parseInt(row.body.params[0].toBlock, 16) <= 20))
 })
@@ -228,7 +313,7 @@ test('history does not repaint pixels or replace a newer live painter', async ()
   await f.background({head: 12})
 })
 test('clear events preserve the original white pixels and subsequent painter attribution', async () => {
-  const f = await fixture(); await f.loaded({pixels: [{index: 0, rgb: 0x112233}]}); const done = f.api.sync(12)
+  const f = await fixture(); await f.loaded({pixels: [{index: 0, rgb: 0x112233}]}); const done = f.sync(12)
   await f.reply(f.pending('logs')[0], [cleared(11), painted(12, [{index: 1, rgb: 0x445566}])]); await done
   assert.equal(f.api.colorAt(0), 0xffffff); assert.equal(f.api.colorAt(1), 0x445566); assert.equal(f.api.board.clearedAt, 11)
   assert.equal(f.api.whoPainted(0), null); assert.equal(f.api.whoPainted(1).block, 12)
@@ -236,7 +321,7 @@ test('clear events preserve the original white pixels and subsequent painter att
 test('a listener context change refuses later old-context notifications and cursor publication', async () => {
   const f = await fixture(); await f.loaded(); const seen = []
   let off; off = f.api.onChanged(() => {off(); f.change({rpc: beta, contract: B, canvas: {...f.endpoint.canvas}})})
-  f.api.onArrived(() => seen.push('old')); const done = f.api.sync(12)
+  f.api.onArrived(() => seen.push('old')); const done = f.sync(12)
   // Remove the reentrant listener through its returned disposer before new allocation.
   // Only the first old-context flush should trigger the selection.
   await f.reply(f.pending('logs')[0], [painted(12, [{index: 0, rgb: 0x112233}])]); await done

@@ -3,16 +3,15 @@
 // One NoM momentum orders exactly one ZVM block, about every fifteen seconds
 // on the devnets, so the chain has a beat rather than a stream. The page looks
 // once per `prefs.refresh` seconds (a momentum by default, never faster) with
-// a single eth_blockNumber. Only when the head moved does it read that block,
-// and only then do listeners run, each told the new head so none of them has
-// to ask for it again. A hidden tab does not look at all, and one coming back
-// looks at once.
+// a single eth_getBlockByNumber for the latest header. Listeners receive any
+// changed head, including a replacement at the last observed height.
+// A hidden tab does not poll and returning to the tab refreshes immediately.
 //
 // Everything that refreshes (the canvas, the totals, a wallet balance) hangs
-// off onBlock, so a tab left open costs the node about four small requests a
-// minute plus one log read per block that actually carried something.
+// off onBlock.
 
 import {reactive, watch} from 'vue'
+import type {Hex} from 'viem'
 import {endpoint, reachable} from './endpoint'
 import {publicClient} from '@zvm/web/evm'
 import {prefs} from './prefs'
@@ -40,15 +39,21 @@ export const chain = reactive<ChainState>({
   error: null,
 })
 
-const onBlockListeners = new Set<(head: number) => void>()
+export interface BlockReference {
+  number: number
+  hash: Hex
+  parentHash: Hex
+}
 
-export function onBlock(fn: (head: number) => void): () => void {
+const onBlockListeners = new Set<(head: BlockReference) => void>()
+
+export function onBlock(fn: (head: BlockReference) => void): () => void {
   onBlockListeners.add(fn)
   return () => onBlockListeners.delete(fn)
 }
 
 let timer: number | undefined
-let lastSeen: number | null = null
+let lastSeen: BlockReference | null = null
 let started = false
 let generation = 0
 let armGeneration = 0
@@ -78,23 +83,26 @@ async function read(chainId: number, current: () => boolean): Promise<void> {
   try {
     const client = publicClient(chainId)
     if (!current()) return
-    const number = Number(await client.getBlockNumber({cacheTime: 0}))
+    const block = await client.getBlock({blockTag: 'latest', includeTransactions: false})
     if (!current()) return
+    const number = Number(block.number)
+    if (block.number === null || !Number.isSafeInteger(number) || number < 0 || !block.hash) {
+      throw new Error('The node did not return a mined head')
+    }
+    const head = {number, hash: block.hash, parentHash: block.parentHash}
     chain.chainId = chainId
     if (!current()) return
     chain.error = null
-    if (!current() || number === lastSeen) return
-    const block = await client.getBlock({blockNumber: BigInt(number)})
-    if (!current()) return
+    if (!current() || (number === lastSeen?.number && head.hash === lastSeen.hash)) return
     chain.baseFee = block.baseFeePerGas ?? null
     if (!current()) return
     // Preserve the original per-block exponential cadence estimate.
-    if (chain.timestamp && lastSeen !== null && number > lastSeen) {
-      const gap = (Number(block.timestamp) - chain.timestamp) / (number - lastSeen)
+    if (chain.timestamp && lastSeen !== null && number > lastSeen.number) {
+      const gap = (Number(block.timestamp) - chain.timestamp) / (number - lastSeen.number)
       if (gap > 0 && gap < 120) chain.interval = chain.interval * 0.7 + gap * 0.3
     }
     if (!current()) return
-    lastSeen = number
+    lastSeen = head
     chain.head = number
     if (!current()) return
     chain.timestamp = Number(block.timestamp)
@@ -103,7 +111,7 @@ async function read(chainId: number, current: () => boolean): Promise<void> {
     if (!current()) return
     for (const fn of onBlockListeners) {
       if (!current()) break
-      fn(number)
+      fn(head)
     }
   } catch (err: any) {
     if (current()) chain.error = err?.shortMessage ?? err?.message ?? String(err)

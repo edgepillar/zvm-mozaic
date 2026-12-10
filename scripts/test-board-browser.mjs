@@ -20,23 +20,24 @@ const js = stripTypeScriptTypes(readFileSync('src/core/abi.ts', 'utf8'), {mode: 
 const {MOZAIC_ABI, ROUTER_ABI} = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'))
 const A = '0x' + '1'.repeat(40), B = '0x' + '2'.repeat(40), OTHER = '0x' + '5'.repeat(40), R = '0x' + '3'.repeat(40), ARTIST = '0x' + '4'.repeat(40)
 const DETAIL_TX = '0x' + 'c'.repeat(64), DETAIL_INDEX = 500_500
-const TX = '0x' + 'd'.repeat(64), hash = '0x' + 'e'.repeat(64), zero = '0x' + '0'.repeat(64)
+const TX = '0x' + 'd'.repeat(64), zero = '0x' + '0'.repeat(64)
 const hex = value => '0x' + BigInt(value).toString(16)
+const blockHash = (height, branch = 0) => '0x' + (BigInt(branch) * (1n << 64n) + BigInt(Math.max(0, height))).toString(16).padStart(64, '0')
 const topic = value => keccak256(toBytes(value)), addressTopic = address => '0x' + address.slice(2).padStart(64, '0')
 const px = '0x000000112233'
-const canvasPaint = {address: A, blockNumber: '0x9', transactionHash: TX, transactionIndex: '0x0', logIndex: '0x1', blockHash: hash, removed: false,
+const canvasPaint = {address: A, blockNumber: '0x9', transactionHash: TX, transactionIndex: '0x0', logIndex: '0x1', blockHash: blockHash(9), removed: false,
   topics: [topic('Painted(address,uint256,bytes)'), addressTopic(R)], data: encodeAbiParameters([{type: 'uint256'}, {type: 'bytes'}], [1n, px])}
-const routerPaint = {address: R, blockNumber: '0x9', transactionHash: TX, transactionIndex: '0x0', logIndex: '0x0', blockHash: hash, removed: false,
+const routerPaint = {address: R, blockNumber: '0x9', transactionHash: TX, transactionIndex: '0x0', logIndex: '0x0', blockHash: blockHash(9), removed: false,
   topics: [topic('PaintedBy(address,address,uint256)'), addressTopic(ARTIST), addressTopic(ARTIST)], data: encodeAbiParameters([{type: 'uint256'}], [1n])}
-const DETAIL_CASES = ['late-history-details','late-router-details','live-details','board-updates-retry','history-unavailable-details','unavailable-details']
+const DETAIL_CASES = ['late-history-details','late-router-details','live-details','board-updates-retry','board-canonical-recovery','history-unavailable-details','unavailable-details']
 const GESTURE_CASES = ["pointer-cancel", "held-pointer-context", "pinch-spray", "deferred-route", "view-dimensions"]
 const IMAGE_CASES = ['image-stamp', 'image-close', 'image-replace-guide', 'image-close-pending', 'image-drop', 'image-alpha-count', 'image-stamp-overlap', 'image-tall-preview', 'image-paste-svg', 'image-source-budget', 'image-transfer-budget']
 const MODAL_CASES = ['image-queued-close', 'image-native-escape', 'node-modal-queued-close', 'modal-focus-keyboard']
 const NODE_RPC = 'dialog[open] [data-testid="node-rpc"]'
 const NODE_CONTRACT = 'dialog[open] [data-testid="node-contract"]'
-function detailPaint({block = 9, painter = ARTIST, transaction = TX, rgb = 0x112233} = {}) {
+function detailPaint({block = 9, branch = 0, painter = ARTIST, transaction = TX, rgb = 0x112233} = {}) {
   const packed = '0x' + DETAIL_INDEX.toString(16).padStart(6, '0') + rgb.toString(16).padStart(6, '0')
-  return {...canvasPaint, blockNumber: hex(block), transactionHash: transaction,
+  return {...canvasPaint, blockNumber: hex(block), blockHash: blockHash(block, branch), transactionHash: transaction,
     topics: [canvasPaint.topics[0], addressTopic(painter)],
     data: encodeAbiParameters([{type: 'uint256'}, {type: 'bytes'}], [1n, packed])}
 }
@@ -58,10 +59,14 @@ async function rpc(state, node, call, batched) {
     if (state.name === 'old-head' && node === 'a' && !batched && !state.held.has('head')) return hold(state, 'head', hex(head))
     return hex(head)
   }
-  if (call.method === 'eth_getBlockByNumber') return {number: hex(head), timestamp: hex(head * 15), hash, parentHash: zero,
-    nonce: '0x0000000000000000', difficulty: '0x0', totalDifficulty: '0x0', gasLimit: '0x1c9c380', gasUsed: '0x0', size: '0x0',
-    miner: ARTIST, extraData: '0x', transactions: [], uncles: [], logsBloom: '0x' + '0'.repeat(512), sha3Uncles: zero,
-    stateRoot: zero, transactionsRoot: zero, receiptsRoot: zero, mixHash: zero, baseFeePerGas: '0x7'}
+  if (call.method === 'eth_getBlockByNumber') {
+    const number = call.params[0] === 'latest' ? head : Number(call.params[0])
+    if (number > head) return null
+    return {number: hex(number), timestamp: hex(number * 15), hash: blockHash(number, state.branch), parentHash: blockHash(number - 1, state.branch),
+      nonce: '0x0000000000000000', difficulty: '0x0', totalDifficulty: '0x0', gasLimit: '0x1c9c380', gasUsed: '0x0', size: '0x0',
+      miner: ARTIST, extraData: '0x', transactions: [], uncles: [], logsBloom: '0x' + '0'.repeat(512), sha3Uncles: zero,
+      stateRoot: zero, transactionsRoot: zero, receiptsRoot: zero, mixHash: zero, baseFeePerGas: '0x7'}
+  }
   if (call.method === 'eth_getBalance') {
     const value = second ? hex(8n * 10n ** 18n) : hex(6n * 10n ** 18n)
     if (state.name === 'old-totals' && node === 'a' && !state.held.has('balance')) return hold(state, 'balance', value)
@@ -86,8 +91,13 @@ async function rpc(state, node, call, batched) {
     }
     assert.equal(functionName, 'chunk')
     assert.equal(args[1], 10_000n)
+    const selector = call.params[1]
+    assert.equal(selector?.requireCanonical, true)
+    assert.match(selector?.blockHash, /^0x[\da-f]{64}$/)
     if (DETAIL_CASES.includes(state.name)) {
-      const slot = Math.floor(DETAIL_INDEX / 10), value = args[0] === 50_000n ? '0x' + slot.toString(16).padStart(8, '0') + BigInt(0x112233 ^ 0xffffff).toString(16).padStart(64, '0') : '0x'
+      const slot = Math.floor(DETAIL_INDEX / 10)
+      const rgb = [0x112233, 0x445566, 0x778899][state.branch ?? 0]
+      const value = args[0] === 50_000n ? '0x' + slot.toString(16).padStart(8, '0') + BigInt(rgb ^ 0xffffff).toString(16).padStart(64, '0') : '0x'
       return encode(abi, functionName, value)
     }
     const colour = ['old-chunk', 'canvas-switch'].includes(state.name) ? (second ? 0x446688 : 0xff0000) : 0x112233
@@ -99,6 +109,12 @@ async function rpc(state, node, call, batched) {
   if (call.method === 'eth_getLogs') {
     if (['old-history', 'old-log-error'].includes(state.name) && node === 'a' && !state.held.has('history')) return hold(state, 'history', [canvasPaint])
     const filter = call.params[0], from = Number(filter.fromBlock), to = Number(filter.toBlock)
+    if (state.name === 'board-canonical-recovery') {
+      if (!state.branch) return hold(state, 'old-canonical-history', [detailPaint()])
+      const painter = state.branch === 1 ? OTHER : ARTIST
+      const rgb = state.branch === 1 ? 0x445566 : 0x778899
+      return from <= head && to >= head ? [detailPaint({block: head, branch: state.branch, painter, rgb})] : []
+    }
     if (['late-history-details','history-unavailable-details'].includes(state.name) && node === 'a' && !state.held.has('detail-history')) return hold(state, 'detail-history', [detailPaint()])
     if (state.name === 'history-unavailable-details') return state.historyRestored ? [detailPaint()] : {fixtureError: 'controlled recent history refusal'}
     if (state.name === 'board-updates-retry') {
@@ -561,7 +577,7 @@ async function failureDetail(error, state, page) {
 try {
   browser = await puppeteer.launch({executablePath, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--no-first-run']})
   const browserVersion = await browser.version()
-  for (const name of ['old-head', 'old-totals', 'late-router', 'unavailable', 'old-chunk', 'old-history', 'old-log-error', 'canvas-switch', 'draft-context', 'draft-fast-return', 'draft-storage-reload', 'legacy-storage-migration', 'draft-concurrent-recovery', 'late-history-details', 'late-router-details', 'live-details', 'board-updates-retry', 'history-unavailable-details', 'unavailable-details', 'pointer-cancel', 'held-pointer-context', 'pinch-spray', 'deferred-route', 'view-dimensions', 'image-stamp', 'image-close', 'image-replace-guide', 'image-close-pending', 'image-drop', 'image-queued-close', 'image-native-escape', 'node-modal-queued-close', 'image-alpha-count', 'image-stamp-overlap', 'image-tall-preview', 'image-paste-svg', 'image-source-budget', 'image-transfer-budget', 'modal-focus-keyboard']) {
+  for (const name of ['old-head', 'old-totals', 'late-router', 'unavailable', 'old-chunk', 'old-history', 'old-log-error', 'canvas-switch', 'draft-context', 'draft-fast-return', 'draft-storage-reload', 'legacy-storage-migration', 'draft-concurrent-recovery', 'late-history-details', 'late-router-details', 'live-details', 'board-updates-retry', 'board-canonical-recovery', 'history-unavailable-details', 'unavailable-details', 'pointer-cancel', 'held-pointer-context', 'pinch-spray', 'deferred-route', 'view-dimensions', 'image-stamp', 'image-close', 'image-replace-guide', 'image-close-pending', 'image-drop', 'image-queued-close', 'image-native-escape', 'node-modal-queued-close', 'image-alpha-count', 'image-stamp-overlap', 'image-tall-preview', 'image-paste-svg', 'image-source-budget', 'image-transfer-budget', 'modal-focus-keyboard']) {
     active = {name, held: new Map(), calls: [], contractCalls: []}; const state = active
     console.log('MOZAIC-BOARD-BROWSER-START ' + JSON.stringify({case: name, source}))
     const context = await browser.createBrowserContext(), page = await context.newPage()
@@ -793,6 +809,33 @@ try {
       assert.deepEqual(liveQueries().map(row => [Number(row.params[0].fromBlock), Number(row.params[0].toBlock)]), [[11, 14], [11, 14]])
       results.push({case: name, actualFailedLiveReadsBeforeRetry: 1, actualLastGoodPixelPreserved: true,
         actualRetryButtonUsed: true, actualLiveRangeRetried: [11, 14], actualSelectedBlockAfterRetry: 14, pass: true})
+    } else if (name === 'board-canonical-recovery') {
+      await until(() => state.held.has('old-canonical-history'), 'History from the initial block is still pending')
+      await waitStats(page, 5, 6); await selectDetailPixel(page); await pickText(page, '#112233')
+      const selectors = () => state.calls.filter(row => row.method === 'eth_call' && row.params[1]?.requireCanonical)
+        .map(row => row.params[1].blockHash)
+      assert.deepEqual(selectors(), Array(10).fill(blockHash(10)))
+
+      state.branch = 1; await pauseThroughPicker(page)
+      await until(() => selectors().length === 20, 'A same-height replacement started a new snapshot')
+      await waitStats(page, 5, 6); await quietExceptHeld(page); await selectDetailPixel(page)
+      await pickText(page, '#445566'); await pickText(page, 'block 10'); await detailArtist(page, OTHER)
+      assert.deepEqual(selectors().slice(10), Array(10).fill(blockHash(10, 1)))
+      state.held.get('old-canonical-history').release()
+      await quiet(page); await detailArtist(page, OTHER); await pickText(page, 'block 10')
+
+      state.head = 8; state.branch = 2
+      await page.click('[data-testid="node-picker"]')
+      await page.waitForSelector(NODE_RPC, {visible: true})
+      const lookNow = await page.waitForSelector('::-p-text(Look now)', {visible: true})
+      await lookNow.click()
+      await page.click('dialog[open] button[title="Close"]')
+      await until(() => selectors().length === 30, 'The lower canonical head started a new snapshot')
+      await waitStats(page, 5, 6); await quiet(page); await selectDetailPixel(page)
+      await pickText(page, '#778899'); await pickText(page, 'block 8'); await detailArtist(page, ARTIST)
+      assert.deepEqual(selectors().slice(20), Array(10).fill(blockHash(8, 2)))
+      results.push({case: name, actualSnapshots: [10, 10, 8], snapshotChunksPerHead: 10, lateOldHistoryIgnored: true,
+        actualSameHeightColour: '#445566', actualRollbackColour: '#778899', pass: true})
     } else if (name === 'history-unavailable-details') {
       await until(() => state.held.has('detail-history'), 'The original failing history must actually be held')
       await waitStats(page, 5, 6); await selectDetailPixel(page); await pickText(page, 'Reading recent activity...')
@@ -1499,12 +1542,12 @@ try {
   }
   console.log('MOZAIC-BOARD-BROWSER-AGGREGATE ' + JSON.stringify({source, attempted: results.length + failures.length, passed: results.length, failures}))
   assert.deepEqual(failures, [], 'All independent production scenarios must pass')
-  assert.equal(results.length, 39); assert.deepEqual(errors, []); assert.deepEqual(unexpected, [])
+  assert.equal(results.length, 40); assert.deepEqual(errors, []); assert.deepEqual(unexpected, [])
   assert.ok(delivered.has('index.html') && Array.from(delivered.keys()).some(name => name.endsWith('.js')))
   console.log('MOZAIC-BOARD-BROWSER-SUMMARY ' + JSON.stringify({schema: 1, source, cases: results.length, passed: results.length, failed: 0,
     browserVersion, nodeVersion: process.version, platform: process.platform, architecture: process.arch,
     actualProductPageVisibility: 'visible', independentScenarioFailuresCollectedBeforeFinalVerdict: true,
-    actualProductionEntryRoutes: ['canvas', 'gallery'], actualDraftPixelsPreserved: 1, actualIndexedDBAndLegacyStorage: true, nativeStorageLockCases: 4, actualDraftReloadCases: 2, actualSharedDraftRecoveryCases: 1, actualPixelDetailCases: 6, stationaryPointerDetailCases: 2, actualBoardReadRetryCases: 2, actualGestureAndNavigationCases: 5, actualTouchInputCases: 3, actualRouteTimerBoundaryCases: 1, actualSmallCanvasCases: 1, actualImageImportCases: 14, actualImageBudgetCases: 1, actualImageTransferBudgetCases: 1, actualBrowserClipboardEventCases: 3, actualNativePictureSizeCases: 1, actualNativeAlphaCountCases: 1, actualNativeStampOverlapCases: 1, actualNativeFileDropCases: 4, actualNativeModalCases: 4, actualModalFocusKeyboardCases: 1, actualQueuedModalCloseCases: 2, actualNativeEscapeCases: 5, actualNativePNGPlacementCases: 3, actualNativeSVGResourceCases: 5, actualExplicitObjectURLLifetimeCases: 6, actualPendingImportCloseCases: 2,
+    actualProductionEntryRoutes: ['canvas', 'gallery'], actualDraftPixelsPreserved: 1, actualIndexedDBAndLegacyStorage: true, nativeStorageLockCases: 4, actualDraftReloadCases: 2, actualSharedDraftRecoveryCases: 1, actualPixelDetailCases: 7, stationaryPointerDetailCases: 2, actualBoardReadRetryCases: 2, actualCanonicalBoardRecoveryCases: 1, actualGestureAndNavigationCases: 5, actualTouchInputCases: 3, actualRouteTimerBoundaryCases: 1, actualSmallCanvasCases: 1, actualImageImportCases: 14, actualImageBudgetCases: 1, actualImageTransferBudgetCases: 1, actualBrowserClipboardEventCases: 3, actualNativePictureSizeCases: 1, actualNativeAlphaCountCases: 1, actualNativeStampOverlapCases: 1, actualNativeFileDropCases: 4, actualNativeModalCases: 4, actualModalFocusKeyboardCases: 1, actualQueuedModalCloseCases: 2, actualNativeEscapeCases: 5, actualNativePNGPlacementCases: 3, actualNativeSVGResourceCases: 5, actualExplicitObjectURLLifetimeCases: 6, actualPendingImportCloseCases: 2,
     servedBuildFiles: Object.fromEntries(Array.from(delivered).sort()), unexpectedExternalRequests: 0, pageOrFixtureErrors: 0,
     walletProvidersConnected: 0, publicNetworkOrRealNoMExecution: false, sourceTestHooksOrProductModuleReplacements: 0}))
 } catch (error) {

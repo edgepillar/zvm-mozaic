@@ -131,8 +131,8 @@ export function swapColors() {
 /**
  * How often the page looks at the chain. The default is one momentum: a new
  * block cannot land faster than that, so polling more often only spends the
- * node's time learning that nothing changed. Each look is one eth_blockNumber;
- * a block that moved costs one eth_getLogs and one block read on top.
+ * node's time learning that nothing changed. Each look reads the latest
+ * header. A changed header can start a log read or a fresh canvas snapshot.
  */
 export const REFRESH_CHOICES = [
   {s: 15, label: '15 s'},
