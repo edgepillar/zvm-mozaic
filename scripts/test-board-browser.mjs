@@ -807,7 +807,10 @@ try {
       state.historyRestored = true
       await page.click(status + ' button')
       await page.waitForSelector(status, {hidden: true})
-      await detailArtist(page, ARTIST); await pickText(page, 'block 9')
+      await page.waitForFunction(address => document.querySelector('[data-testid="pick-painter"]')?.getAttribute('title')?.toLowerCase() === address,
+        {timeout: 20_000}, ARTIST.toLowerCase())
+      assert.equal((await stats(page))[1], '1')
+      await pickText(page, 'block 9')
       results.push({case: name, actualPointerSelection: true, failedHistoryDoesNotClaimNoPaint: true,
         actualSelectedKnowledgeBeforeRetry: 'Recent activity could not be read.', currentSnapshotRemainsReady: true,
         actualRetryButtonUsed: true, actualSelectedPainterAfterRetry: ARTIST,
