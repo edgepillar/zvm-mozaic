@@ -811,7 +811,9 @@ try {
         actualRetryButtonUsed: true, actualLiveRangeRetried: [11, 14], actualSelectedBlockAfterRetry: 14, pass: true})
     } else if (name === 'board-canonical-recovery') {
       await until(() => state.held.has('old-canonical-history'), 'History from the initial block is still pending')
-      await waitStats(page, 5, 6); await selectDetailPixel(page); await pickText(page, '#112233')
+      await waitStats(page, 5, 6)
+      await drawPixel(page, 24); await badge(page, 1); await page.keyboard.press('h')
+      await selectDetailPixel(page); await pickText(page, '#112233')
       const selectors = () => state.calls.filter(row => row.method === 'eth_call' && row.params[1]?.requireCanonical)
         .map(row => row.params[1].blockHash)
       assert.deepEqual(selectors(), Array(10).fill(blockHash(10)))
@@ -822,7 +824,8 @@ try {
       await pickText(page, '#445566'); await pickText(page, 'block 10'); await detailArtist(page, OTHER)
       assert.deepEqual(selectors().slice(10), Array(10).fill(blockHash(10, 1)))
       state.held.get('old-canonical-history').release()
-      await quiet(page); await detailArtist(page, OTHER); await pickText(page, 'block 10')
+      await quiet(page); await pickText(page, 'block 10')
+      assert.equal(await page.$eval('[data-testid="pick-painter"]', node => node.title.toLowerCase()), OTHER.toLowerCase())
 
       state.head = 8; state.branch = 2
       await page.click('[data-testid="node-picker"]')
@@ -834,8 +837,11 @@ try {
       await waitStats(page, 5, 6); await quiet(page); await selectDetailPixel(page)
       await pickText(page, '#778899'); await pickText(page, 'block 8'); await detailArtist(page, ARTIST)
       assert.deepEqual(selectors().slice(20), Array(10).fill(blockHash(8, 2)))
+      await badge(page, 1)
+      await page.keyboard.down('Control'); await page.keyboard.press('z'); await page.keyboard.up('Control')
+      await badge(page, 0)
       results.push({case: name, actualSnapshots: [10, 10, 8], snapshotChunksPerHead: 10, lateOldHistoryIgnored: true,
-        actualSameHeightColour: '#445566', actualRollbackColour: '#778899', pass: true})
+        actualSameHeightColour: '#445566', actualRollbackColour: '#778899', draftUndoAfterRecovery: true, pass: true})
     } else if (name === 'history-unavailable-details') {
       await until(() => state.held.has('detail-history'), 'The original failing history must actually be held')
       await waitStats(page, 5, 6); await selectDetailPixel(page); await pickText(page, 'Reading recent activity...')

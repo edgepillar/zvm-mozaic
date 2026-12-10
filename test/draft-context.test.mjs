@@ -72,6 +72,7 @@ async function fixture({autoPut = true, saved = new Map()} = {}) {
   const draw = (i, c = 0x112233) => {api.beginStroke(); api.put(i % W, Math.floor(i / W), c); api.endStroke()}
   const loaded = async (values = {}, data = null) => {await transition(values); await answer(reads.at(-1), data); await frame()}
   return {api, board, endpoint, reads, writes, legacy, saved, toasts, timers, frames, transition, answer, draw, loaded, flush, frame, advance,
+    async replaceSnapshot() {board.status = 'loading'; await flush(); board.status = 'ready'; await frame()},
     async failRead(row) {row.reject(new Error('Controlled read failure')); await tick()},
     async commit(row) {if (row.bytes !== null) saved.set(row.key, row.bytes); row.resolve(); await tick()},
     async hide() {document.visibilityState = 'hidden'; events.get('visibilitychange')(); await tick()},
@@ -127,6 +128,21 @@ if (baseline) {
     await f.transition(); await f.frame(); assert.deepEqual(f.outgoing(), [[1, 0x112233]]); assert.equal(f.reads.filter(r => r.key === key()).length, 1)
   })
   test('same-partition RPC changes retain current unsaved pixels', async () => {const f = await fixture(); await f.loaded(); f.draw(3); await f.transition({rpc: 'http://other.invalid/rpc'}); await f.frame(); assert.deepEqual(f.outgoing(), [[3, 0x112233]]); assert.equal(f.reads.length, 1)})
+  test('a same-canvas replacement keeps the draft, undo and pending layers', async () => {
+    const f = await fixture()
+    await f.loaded()
+    f.api.markSent([{index: 0, rgb: 0xff0000}])
+    f.draw(1)
+    await f.frame()
+    await f.replaceSnapshot()
+    assert.equal(f.api.pending.get(0), 0xff0000)
+    assert.deepEqual(f.outgoing(), [[1, 0x112233]])
+    assert.equal(f.api.draftState.canUndo, true)
+    f.api.undo()
+    await f.frame()
+    assert.deepEqual(f.outgoing(), [])
+    assert.equal(f.api.pending.get(0), 0xff0000)
+  })
   test('an A B A return shares the original pending A read and retains A edits', async () => {
     const f = await fixture(); await f.transition(); const a = f.reads[0]; f.draw(3); await f.frame()
     await f.transition({chain: 2, address: B}); await f.answer(f.reads.at(-1)); await f.transition(); assert.equal(f.reads.length, 2)

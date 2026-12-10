@@ -423,6 +423,7 @@ let storageEpoch = 0
 let activeDraft: {epoch: number; record: SavedDraft} | null = null
 const storageContext = () => [board.status, endpoint.rpc, endpoint.chainId, endpoint.contract,
   endpoint.canvas, board.width, board.height] as const
+let layersFor: ReturnType<typeof storageContext> | null = null
 const ownsDraft = () => activeDraft !== null && activeDraft.epoch === storageEpoch &&
   board.status === 'ready' && storeKey() === activeDraft.record.key
 
@@ -623,8 +624,12 @@ watch(storageContext, () => {
   storageEpoch++
 }, {flush: 'sync'})
 
-watch(storageContext, ([s]) => {
-  if (s === 'loading') {
+watch(storageContext, (next) => {
+  const [s] = next
+  // A new chain snapshot for the same canvas leaves local edit and pending
+  // layers intact. An endpoint or dimension change still resets those layers.
+  if (s === 'loading' && next.some((value, index) => index > 0 && value !== layersFor?.[index])) {
+    layersFor = next
     draft.reset()
     pending.reset()
     changed = 0
